@@ -1,0 +1,264 @@
+# Trip API
+
+The HTTP API supports trip, day, stop, route-leg, revision and export operations. Provider search and route-estimation endpoints are available when provider adapters are injected into the server. AI itinerary generation is not exposed through an HTTP endpoint yet.
+
+**Authentication is not implemented yet.** Keep the service bound to localhost or an otherwise trusted network. Do not expose this API to the public internet.
+
+All endpoints are under `/api`. Requests with a body must use `Content-Type: application/json`; request bodies are limited to 1 MiB. Responses are JSON unless the status is `204 No Content`. API responses are sent with `Cache-Control: no-store`.
+
+## Trips
+
+### List trips
+
+`GET /api/trips`
+
+Returns trips ordered by most recently updated:
+
+```json
+{
+  "trips": []
+}
+```
+
+### Create a trip
+
+`POST /api/trips`
+
+Example request:
+
+```json
+{
+  "name": "Example weekend",
+  "startDate": "2027-03-12",
+  "endDate": "2027-03-14",
+  "startLocation": {
+    "label": "Example town",
+    "latitude": -37.8,
+    "longitude": 144.9
+  },
+  "preferences": {
+    "interests": ["scenic", "photography"],
+    "roadSurface": "sealed_preferred"
+  }
+}
+```
+
+The create validator supplies default planning preferences when omitted. A successful request returns `201 Created`, a `Location` header for the new trip, and:
+
+```json
+{
+  "trip": {
+    "id": "server-generated-id",
+    "name": "Example weekend",
+    "status": "draft"
+  }
+}
+```
+
+The response above is abbreviated; the API returns the complete trip record.
+
+### Retrieve a trip
+
+`GET /api/trips/{id}`
+
+Returns `200 OK` with `{ "trip": ... }`, or `404 Not Found` when the ID does not exist.
+
+### Update a trip
+
+`PATCH /api/trips/{id}`
+
+Only supplied fields are changed. Supported fields are `name`, `status`, `startDate`, `endDate`, `startLocation`, `endLocation` and `preferences`.
+
+- Set `startDate`, `endDate` or `endLocation` to `null` to clear that optional field.
+- A supplied `preferences` object is merged with the current preferences. Meal-window objects are merged individually; supplied lists replace their existing lists.
+- The server controls the trip ID and creation/update timestamps.
+
+A successful update returns `200 OK` with the updated trip.
+
+### Duplicate a trip
+
+`POST /api/trips/{id}/duplicate`
+
+Creates an independent copy of the trip, including its days, stop records, stop ordering, lock state, planned arrival/departure times and route-leg snapshots. The copy receives new trip/day/stop/association/route-leg IDs, starts in `draft` status and is named `Copy of {source name}`. A new initial revision is created for the copy. The source trip is not modified. Returns `201 Created` with a `Location` header and `{ "trip": ... }`, or `404 Not Found` when the source does not exist.
+
+### Delete a trip
+
+`DELETE /api/trips/{id}`
+
+Returns `204 No Content` when deleted, or `404 Not Found` when the ID does not exist.
+
+### Estimate trip fuel
+
+`POST /api/trips/{id}/fuel-estimate`
+
+Example request:
+
+```json
+{
+  "consumptionLitresPer100Km": 8.5,
+  "fuelPricePerLitre": 1.85
+}
+```
+
+The server sums the saved route-leg distances for all trip days and calculates estimated litres and cost from the supplied vehicle consumption and fuel price. The API does not infer vehicle data or fuel prices. It returns `422` when the trip has no saved route estimates, `400` for invalid inputs, and `200` with `fuelEstimate` including distance, estimated litres, estimated cost and the number of route legs.
+
+## Trip days
+
+Trip days belong to a trip and have a unique `dayNumber` within that trip.
+
+### List and create trip days
+
+- `GET /api/trips/{tripId}/days` returns `{ "days": [...] }`.
+- `POST /api/trips/{tripId}/days` creates a day and returns `201 Created`, a `Location` header and `{ "day": ... }`.
+
+A day can include `dayNumber`, an optional `date`, optional `startLocation` and `endLocation`, and `notes`. The owning `tripId` is taken from the URL, not the request body.
+
+### Retrieve, update and delete a trip day
+
+- `GET /api/trips/{tripId}/days/{dayId}` returns `{ "day": ... }`.
+- `PATCH /api/trips/{tripId}/days/{dayId}` updates only supplied fields.
+- `DELETE /api/trips/{tripId}/days/{dayId}` returns `204 No Content`.
+
+Set `date`, `startLocation` or `endLocation` to `null` in a PATCH request to clear that optional field. The server controls the trip and day IDs.
+
+A day number already used by another day in the same trip returns `409 Conflict`.
+
+## Error responses
+
+| Status | Meaning |
+|---|---|
+| `400` | Invalid JSON, trip ID or validation failure. Validation failures include an `issues` array. |
+| `404` | Trip, trip day or API path not found. |
+| `409` | A trip day number is already in use within the trip. |
+| `422` | A configured provider cannot honour a requested optional capability. |
+| `502` | An external provider request failed. The upstream error detail is not returned. |
+| `405` | Method not supported; the response includes an `Allow` header. |
+| `413` | Request body exceeds 1 MiB. |
+| `415` | Request body is not sent as JSON. |
+| `503` | Trip storage or a requested provider is not configured in the current server configuration. |
+| `500` | Unexpected server error. |
+
+Trip records are persisted in the SQLite database under the configured data directory.
+
+## Provider operations
+
+These endpoints proxy requests to configured provider adapters and return their `ProviderResponse` envelope:
+
+```
+POST /api/providers/geocode
+POST /api/providers/places
+POST /api/providers/route
+```
+
+All requests use `Content-Type: application/json`.
+
+### Geocoding
+
+`POST /api/providers/geocode`
+
+```json
+{ "query": "Melbourne, Victoria", "limit": 5 }
+```
+
+Optional `near` coordinates can be supplied by providers that support proximity bias. The bundled Nominatim adapter does not support that option and returns `422` when it is requested.
+
+### Places
+
+`POST /api/providers/places`
+
+```json
+{
+  "query": "",
+  "near": { "latitude": -37.8, "longitude": 144.9 },
+  "radiusMetres": 5000,
+  "categories": ["scenic_lookout", "cafe"],
+  "interests": ["photography"],
+  "limit": 20
+}
+```
+
+A nearby coordinate is required. Radius is limited to 100–20,000 metres and the result limit to 1–50.
+
+### Route estimate
+
+`POST /api/providers/route`
+
+```json
+{
+  "from": { "label": "Origin", "latitude": -37.8, "longitude": 144.9 },
+  "to": { "label": "Destination", "latitude": -37.9, "longitude": 145.0 },
+  "options": { "avoidTolls": false, "roadSurface": "any" }
+}
+```
+
+The bundled OSRM adapter can only honour `avoidTolls: false` and `roadSurface: "any"`; unsupported preferences return `422`.
+
+### Provider configuration
+
+Provider adapters are injected through `createHandler({ providers })`. The default `server/index.ts` configuration does not select or configure external providers, so these endpoints return `503` until a deployment supplies them. No public geocoding, places or routing endpoint is selected automatically.
+
+A successful response has the shape:
+
+```json
+{
+  "data": [],
+  "metadata": {
+    "provider": "provider-id",
+    "retrievedAt": "2026-12-20T00:00:00.000Z",
+    "expiresAt": "2026-12-20T00:05:00.000Z",
+    "attribution": "Provider attribution"
+  }
+}
+```
+
+Provider responses may include different data types and optional metadata. Respect attribution and expiry information when displaying results.
+
+Provider-specific errors return `502 Bad Gateway`; unsupported provider capabilities return `422 Unprocessable Content`; an unconfigured provider returns `503 Service Unavailable`.
+
+## Day schedule
+
+`GET /api/trips/:tripId/days/:dayId/schedule?startTime=08:00`
+
+Calculates a read-only day schedule from the saved day-stop order, stop visit durations, trip meal/driving preferences and persisted route-leg durations. The `startTime` query parameter is required and must use 24-hour `HH:mm` format.
+
+The response includes:
+
+- `schedule`: arrival/departure times, total driving and stop minutes, and warnings for meal windows or daily driving targets.
+- `routeLegs`: the saved route estimates used for the calculation, including provider and calculation timestamps.
+
+The endpoint does not recalculate routes, alter the itinerary or persist schedule times. It returns `422` when the day does not have exactly one usable incoming route estimate per stop, when preferences are invalid, or when the calculated day extends past midnight. Route estimates may be stale; inspect each leg's `calculatedAt` and provider metadata.
+
+## AI itinerary suggestion
+
+`POST /api/trips/:tripId/suggest-itinerary?radiusMetres=20000&candidateLimit=50`
+
+This endpoint uses the trip's saved preferences and locations to gather place candidates, then asks the configured itinerary provider for an editable suggestion. It does not accept candidate places from the client.
+
+- Searches around the trip start, configured day start/end locations and trip end location (up to five unique search areas).
+- Applies the trip's exclusions to provider-sourced candidates.
+- Includes saved stops as required candidates so a suggestion does not silently drop existing itinerary entries.
+- Resolves required-stop names to real candidate IDs where possible; unresolved names are returned as warnings.
+- Validates the AI response against the exact candidate IDs, required places and locked positions before returning it.
+- Returns the candidate data and provider metadata used to create the suggestion.
+
+The response is a draft only. It is not saved to the trip and does not change day-stop order. It includes a short-lived `draftId` that can be passed to `POST /api/trips/{tripId}/apply-suggestion` to explicitly apply the result. Drafts expire after 15 minutes, are held in process memory, and are lost if the server restarts. Applying a draft is rejected if the trip has changed since generation. Existing saved stops are held at their current day and order; new stops are added as generated stops, scheduled times and complete route estimates are persisted, and a pre-apply revision snapshot is created. Applying requires complete route estimates and day schedules. An itinerary exceeding the daily driving maximum or containing a visit outside published opening hours requires `confirmWarnings: true`. If a routing provider is configured, the response includes per-day route estimates, distance/driving totals and a check against the trip's daily driving maximum. When every route estimate is available, it also returns clock-time day schedules using the requested `startTime` (default `09:00`) and `visitDurationMinutes` (default `45`). Existing saved stops retain their stored durations; new candidate stops use the explicit default duration and the response warns about that assumption. The schedule includes the final return leg where a day end location is configured. If routing is not configured or cannot honour the road-surface preference, day schedules are omitted rather than inventing times. The response also includes `openingHoursChecks` for scheduled stops when day schedules are available. The checker supports a deliberately limited weekly subset of OSM `opening_hours` syntax: day names/ranges, `off`, `open`, `24/7` and simple time ranges (including split shifts). It checks the full planned visit, not just arrival. Unsupported formats, missing dates or missing source hours are returned as `unknown`; they are never treated as confirmed open. These are source-published hours, not a live confirmation that a venue is operating.
+
+Both a places provider and an itinerary suggestion provider must be injected into the server. The default server configuration does not select external providers and returns `503` until configured. Radius is limited to 100–20,000 metres; candidate limit is 1–50.
+
+
+### Apply an AI itinerary suggestion
+
+`POST /api/trips/{tripId}/apply-suggestion`
+
+Request body:
+
+```json
+{ "draftId": "the-draft-id", "confirmWarnings": false }
+```
+
+The draft ID is returned by the suggestion endpoint. The server checks that the draft belongs to the trip, has not expired, and was generated against the trip's current revision. It then applies the ordered stops, planned arrival/departure times and verified route legs in one SQLite transaction. Existing stops remain in their original day and position. A revision snapshot is stored before the change.
+
+If the draft exceeds the configured daily driving maximum or includes a visit outside published opening hours, the first request returns `409 Conflict` with `confirmationRequired: true`. Resubmit with `confirmWarnings: true` only after reviewing those warnings. Suggestions without complete route estimates or day schedules, or with unresolved required stops, cannot be applied.
+
+
+AI suggestion schedule warnings include meal-window misses, missing lunch/dinner stops when the day overlaps a configured meal window, and daily driving target breaches. These are preview warnings; the API does not fabricate meal places or silently insert stops.

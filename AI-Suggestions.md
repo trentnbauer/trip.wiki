@@ -1,0 +1,76 @@
+# AI itinerary suggestions
+
+AI itinerary generation is constrained to places returned by the places provider. The model is not allowed to invent place IDs or treat generated place names as verified places.
+
+## Request contract
+
+An AI suggestion request includes:
+
+- Trip dates, locations and planning preferences.
+- Real place candidates returned by the places provider.
+- `requiredPlaceIds` that must appear in the suggestion.
+- `lockedStops` with each user-edited stop's `placeId`, `dayNumber` and `order`.
+
+Every existing saved stop is included as a locked stop and must remain at the same day and position. This gives the validator enough information to check placement rather than merely checking that a saved ID appears somewhere, and ensures applying a draft does not move manually arranged stops.
+
+## Response validation
+
+`validateAiItinerarySuggestion()` checks untrusted model output before it is used:
+
+- Every suggested place ID must match a supplied candidate.
+- A place can appear only once across the itinerary.
+- Day numbers must be unique and within the trip's date range.
+- Every required place must be included.
+- Every locked stop must remain at its specified day and position.
+- Rationale and warning fields are bounded and unknown fields are rejected.
+
+This validation does not prove route feasibility, opening hours or provider freshness. Those checks remain the responsibility of the routing and places layers. AI output is a suggestion, not a source of factual place or route data.
+
+## OpenAI-compatible adapter
+
+`OpenAICompatibleItineraryProvider` accepts a configured base URL, model name and optional API key. It can target hosted services or a local OpenAI-compatible endpoint; the application does not hard-code a provider URL or model.
+
+The adapter requests JSON output, parses the completion and runs `validateAiItinerarySuggestion()` before returning it. HTTP errors, malformed response envelopes, invalid JSON and constraint violations are surfaced as errors rather than accepted as itinerary data.
+
+The adapter uses the shared provider request executor with a 60-second default timeout. AI chat-completion requests use POST and are not retried unless the configured provider explicitly supports idempotent retries.
+
+An optional bounded in-memory provider cache can retain validated suggestions for a caller-selected TTL (five minutes when a cache is supplied and no TTL is specified). Only successfully validated suggestions are cached. Cache keys include the model and request parameters, not API credentials.
+
+## Suggestion API workflow
+
+`POST /api/trips/:tripId/suggest-itinerary` is the server-side entry point for generating a draft from a saved trip.
+
+The server gathers candidates from the configured places provider using the trip's start/day/end locations and interests. It filters configured exclusions, adds saved stops as required candidates, resolves named required stops where possible, and passes only provider-backed candidate IDs to the AI adapter. The response is validated again at the HTTP boundary.
+
+The endpoint returns the suggestion, candidate place records, source metadata and unresolved required stops. It does not persist changes. Existing stops are included as required candidates with saved-stop provenance; they are not represented as newly provider-verified places. Explicitly locked associations are also passed with their day and order position.
+
+If a routing provider is injected, the endpoint calculates route estimates between the suggested places and checks each day's estimated driving time against the trip's configured maximum. The estimates are returned in `routeVerification` with provider metadata and are not persisted. If the provider is missing, fails or cannot honour the trip's road-surface preference, the response reports `not_configured`, `partial` or `unsupported` rather than fabricating results. When route estimates are complete, the API also returns clock-time day schedules. The caller can set `startTime` (default `09:00`) and `visitDurationMinutes` (default `45`). Existing saved stops keep their stored visit durations; new provider-backed candidates use the configured default. Driving legs include the final return journey where an end location is configured. Schedules are omitted when route estimates are incomplete. Scheduled visits are also checked against the published `openingHours` data when available. The checker supports a limited weekly OSM syntax subset and returns `open`, `closed` or `unknown` for each scheduled place. Unsupported syntax, missing dates and missing hours remain unknown rather than being treated as open. This is a comparison with source-published hours, not live business-status verification.
+
+
+## Applying a suggestion
+
+The apply endpoint requires the draft ID returned by generation. Drafts are held in memory for 15 minutes and are invalidated by a server restart or any intervening trip revision. Every existing stop is held at its current day and order, so applying a draft does not silently move a user's saved stops. New places become generated stops. When the draft has complete route estimates and day schedules, applying stores those route legs and planned arrival/departure times in the same transaction as the stop changes, with a revision snapshot taken first.
+
+An unresolved required stop, incomplete routing or unavailable day schedule blocks application. A daily-driving maximum breach or a planned visit outside published opening hours requires an explicit `confirmWarnings: true` on the apply request.
+
+
+## Day and meal-window constraints
+
+The AI prompt asks the model to keep each day geographically coherent, use only day numbers within the trip dates, respect the configured daily driving target and maximum, and place available lunch/dinner candidates within their configured windows. Coordinates are only a rough proximity signal to the model; server-calculated route estimates and schedules remain authoritative.
+
+The schedule preview reports when a day overlaps a lunch or dinner window but has no stop of the corresponding category, when a meal stop arrives outside its configured window, and when driving exceeds the daily target. The server does not invent or automatically insert meal places. If no suitable candidate was found, the warning is shown for the user to resolve.
+
+
+## Applying schedule warnings
+
+Applying an AI draft requires explicit confirmation when its calculated day schedule misses a configured lunch or dinner window, omits a meal stop during an overlapping meal window, or exceeds the daily driving target. The preview response includes the relevant warning text. A caller must resubmit the apply request with `confirmWarnings: true` to proceed. This is separate from the configured daily driving maximum and opening-hours checks, which already have their own confirmation requirements.
+
+
+## Multi-day accommodation candidates
+
+For a trip spanning multiple dates, the suggestion endpoint requests accommodation places in addition to the usual interest and meal categories. The AI prompt asks for a provider-backed accommodation candidate at the end of a day when suitable, so the next day can begin from that location. No accommodation is invented. If the places provider returns no accommodation candidate, the draft includes a warning so the user can add an overnight stop manually or widen the search area.
+
+
+## Overnight opening hours
+
+The opening-hours checker recognises basic ranges that continue past midnight, such as `Fr 22:00-02:00`. For an early-morning visit, it checks the previous weekday's overnight range as well as the current weekday's hours. Unsupported opening-hours syntax remains `unknown`; this is a deliberately limited parser, not a full implementation of the OSM opening-hours specification.

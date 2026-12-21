@@ -1,0 +1,110 @@
+# Provider integration
+
+Trip planning uses provider contracts for geocoding, places, routing and AI suggestions. The contracts live in `server/providers/contracts.ts`; implementations can be added without coupling the itinerary domain to a specific vendor.
+
+## Response metadata
+
+Provider results use a `ProviderResponse<T>` envelope containing:
+
+- `provider`: the provider identifier.
+- `retrievedAt`: when the app retrieved the response.
+- `expiresAt`: optional cache expiry.
+- `verifiedAt`: optional source verification time.
+- `attribution`: optional attribution text required by the provider.
+
+Provider metadata describes retrieval and source provenance. It does not by itself prove that a place is open or that a route is currently accurate.
+
+## Response cache
+
+`MemoryProviderCache<T>` in `server/providers/cache.ts` provides a bounded in-memory cache.
+
+- Each entry receives its own TTL, chosen by the provider adapter according to that provider's terms.
+- Expired entries are removed lazily when accessed or when the cache size is read.
+- The cache uses least-recently-used eviction when it reaches its configured capacity.
+- Values are cloned on write and read so callers cannot mutate the cached value.
+- Cache entries are lost when the server process restarts; this is not persistent storage.
+- `ProviderResponseCache<T>` adds a configurable five-minute default TTL, cache expiry metadata and in-flight request de-duplication. Successful responses only are cached.
+- No background timer is created.
+
+Use `createProviderCacheKey(provider, operation, input)` to create a stable opaque key. Object property order does not affect the key, while array order does. Only include JSON request parameters that affect the result. Never include API credentials or user secrets.
+
+Adapters remain responsible for respecting provider-specific cache restrictions, attribution and freshness requirements. Do not cache errors as successful provider responses.
+
+## Provider HTTP requests
+
+`requestProvider()` in `server/providers/request.ts` wraps provider HTTP calls with a per-attempt timeout and bounded retries.
+
+- Retries transient responses such as `408`, `425`, `429` and `5xx`.
+- Respects `Retry-After` when supplied, capped by the adapter's configured maximum delay.
+- Uses exponential backoff for other retryable failures.
+- Retries `GET`, `HEAD` and `OPTIONS` by default. An adapter must explicitly opt in before retrying a non-idempotent method.
+- Returns the final HTTP response to the adapter; non-retryable client errors are not retried.
+- Propagates caller cancellation and aborts requests that exceed the configured timeout.
+
+Adapters should choose retry and timeout settings appropriate to each provider's rate limits and service terms. Do not retry non-idempotent requests unless the provider supports idempotency.
+
+## OSRM routing adapter
+
+`OsrmRoutingProvider` in `server/providers/osrm-routing.ts` implements the routing contract against an OSRM-compatible HTTP endpoint.
+
+- Configure the endpoint explicitly with `baseUrl`; the adapter does not select or call a public demo server by default.
+- Returns route distance in metres, duration in seconds, encoded polyline geometry, provider ID and calculation timestamp.
+- Uses the shared bounded-timeout/retry request helper.
+- Includes OpenStreetMap contributor attribution in response metadata.
+- Rejects `avoidTolls: true` and every road-surface preference other than `any`. The standard OSRM driving response does not prove those constraints, so the adapter does not silently claim to honour them.
+- Route responses use a configurable in-memory cache (five-minute default) keyed by provider endpoint, origin, destination and route preferences. Cache hits do not make an upstream request.
+
+Deployments should use an OSRM-compatible endpoint whose capacity and data/licensing terms are appropriate for their use. Route results are estimates and should be shown with their provider and retrieval time.
+
+## Nominatim geocoding adapter
+
+`NominatimGeocodingProvider` in `server/providers/nominatim-geocoding.ts` implements text-to-coordinate search against a configured Nominatim-compatible endpoint.
+
+- The endpoint and descriptive application `User-Agent` are mandatory constructor settings; no public endpoint is selected automatically.
+- Results are mapped to canonical `Location` records with OpenStreetMap object IDs where available.
+- The adapter serializes requests and enforces at least one second between request starts per process.
+- Response metadata includes OpenStreetMap attribution.
+- Proximity bias is explicitly rejected because this adapter does not implement it.
+- Search responses use a configurable in-memory cache (24-hour default). Cache hits do not consume the per-process request interval. A shared multi-instance rate limiter is still required when deploying multiple replicas.
+
+### Public Nominatim service restrictions
+
+The public `nominatim.openstreetmap.org` service has a strict usage policy: no more than one request per second across the whole application, a descriptive `User-Agent` or `Referer`, and visible OpenStreetMap attribution. Client-side autocomplete and systematic/bulk querying are not allowed. Periodic geocoding is discouraged; scheduled scripts running longer than a day are limited to four requests per minute. The process-local limiter here is not sufficient for a multi-instance deployment; use a shared proxy/limiter or a suitable hosted/self-hosted service in that case.
+
+Read the [official Nominatim Usage Policy](https://operations.osmfoundation.org/policies/nominatim/) before deliberately configuring the public service. Its policy applies to that public server, not to self-hosted or other independently operated Nominatim services.
+
+## Overpass places adapter
+
+`OverpassPlacesProvider` in `server/providers/overpass-places.ts` searches a bounded radius around supplied coordinates using the app's supported stop categories and interests.
+
+- Requires a nearby coordinate; it does not geocode a text-only region.
+- Builds a constrained Overpass QL query with a 15-second server timeout, a 64 MiB requested memory ceiling and a maximum 20 km search radius.
+- Maps supported OSM tags into the app's stop categories and returns names, coordinates, OSM object IDs and available address/website/opening-hours tags.
+- Serializes requests and spaces their starts by at least one second per process.
+- Detects Overpass `remark` errors even when the HTTP response is successful.
+- Uses an explicit endpoint and descriptive application `User-Agent`; no public endpoint is selected automatically.
+
+Results are candidate places, not a complete or authoritative directory. OSM tags and opening-hours data may be absent or stale. Search responses use a configurable in-memory cache (15-minute default). Cache hits do not consume the per-process request interval. The adapter is available through `POST /api/providers/places` when injected into `createHandler({ providers })`. The default server configuration does not select an endpoint, and its process-local request limiter is not shared across replicas.
+
+Public Overpass instances have shared capacity and apply resource/load-shedding limits; policies and limits vary by instance. Configure an endpoint whose terms and capacity suit the deployment, keep queries geographically bounded, and consider a self-hosted or contracted service for sustained usage. See the [Overpass public-instance guidance](https://dev.overpass-api.de/overpass-doc/en/preface/commons.html) and [Overpass QL settings](https://wiki.openstreetmap.org/wiki/Overpass_API/Overpass_QL).
+
+## Runtime configuration
+
+The production entry point (`server/index.ts`) calls `createProvidersFromEnv()` and injects the resulting adapters into the HTTP handler. Configuration is read from environment variables:
+
+- `NOMINATIM_BASE_URL` enables geocoding.
+- `OVERPASS_ENDPOINT` enables place search.
+- `OSRM_BASE_URL` enables routing.
+- `AI_BASE_URL` and `AI_MODEL` together enable OpenAI-compatible itinerary suggestions.
+- `AI_API_KEY` is optional and is used only as a bearer token for the AI endpoint.
+- `PROVIDER_USER_AGENT` is required if either Nominatim or Overpass is enabled.
+- `AI_PROVIDER_NAME` optionally sets the AI provider identifier in response metadata.
+
+Unset values disable the corresponding adapter. No public endpoint is selected automatically. Incomplete AI configuration or missing required User-Agent settings cause startup to fail rather than silently disabling a partially configured provider.
+
+See [Environment variables](Environment-variables) for the deployment settings. Provider configuration is process-local; caches and Nominatim/Overpass rate limiters are not shared across multiple replicas.
+
+
+## Toll avoidance
+
+The trip planner requests toll-free routes when verifying AI-generated itinerary drafts. A routing provider that cannot honour toll avoidance must report that capability as unsupported; the planner shows route verification as unsupported rather than presenting a route as toll-free. The current OSRM adapter does not claim toll avoidance, so it returns an unsupported-capability warning for this request. Use a routing provider/profile that can explicitly honour toll avoidance to receive verified route estimates.
